@@ -116,3 +116,71 @@ I checked the export with a script and every row below is real.
 - **Freed slots are not offered to anyone.** Mai still has to remember.
 - **No login.** Anyone who can reach the API can change the schedule.
 - **The seed data's existing violations are loaded as-is.** The new rules govern new changes, so the old clashes stay in the data until someone fixes them.
+
+## Phase 3 · Design and build conflict-safe booking
+
+Stack: Java 21, Spring Boot, Spring MVC, Spring Data JPA (Hibernate), Flyway, MySQL 8. Commands and what I saw are in [README.md](README.md).
+
+### Data model
+
+| Table | What it is |
+|---|---|
+| `tutor`, `room`, `student` | The people and places. Six rooms exist; the export uses R1 to R3. |
+| `lesson` | The **occupancy**: one tutor in one room on a day, from a start time for 60 or 90 minutes. |
+| `booking` | One **student's place in a lesson**, with a status: `BOOKED`, `CANCELLED` or `NO_SHOW`. This is the thing the API addresses (`L030`). |
+| `reservation` | One row per 30-minute slot per tutor, room or student. `UNIQUE (resource, day, slot)` is the whole no-clash guarantee. |
+| `booking_change` | Append-only record of every change to a booking. |
+
+- **An exam pair is one lesson with two bookings.** That is why the half-price pair is allowed while a tutor and room still hold only one lesson at a time. Each student still holds their own slot, so the pair cannot hide a student who is double-booked elsewhere.
+- **A booking is never deleted.** Cancelling changes its status and frees its slots; the row and its history stay.
+
+### How a booking cancelled or moved after the tutor was told is represented
+
+- **Every change writes a `booking_change` row** with the type (`CREATED`, `MOVED`, `CANCELLED`, `NO_SHOW`), when, the reason, the **state before** and the **state after** (tutor, room, day, start, length, status, who cancelled).
+- **`after_cutoff` says whether the tutor had already been sent that day.** A day's schedule goes out at 16:00 the day before, so a change made at or after that moment, to a lesson on that day, is flagged. For a move it is flagged if either the old or the new day had already gone out. The flag is stored at the time of the change, so a later change to the cut-off setting does not rewrite history.
+- **A move keeps the same booking reference.** The tutor's earlier message ("L030 at 15:00") can be matched to the change that replaced it, instead of a new reference appearing.
+- **Nothing is overwritten quietly.** The database refuses `UPDATE` and `DELETE` on `booking_change`, so the record cannot be edited, including by me.
+- **What this gives the next feature:** "what changed since the tutor was told" is the changes where `after_cutoff` is true for that tutor's day. I have not built that view.
+
+### Which rules are in the database and which are in code
+
+| Rule | Where | Why |
+|---|---|---|
+| A student, tutor or room cannot hold two lessons at once | **Database**: unique key on slots | This is the owner's "if the system allows it, the system is broken". It has to hold under concurrent requests and for any code that writes, including scripts and the importer. A check in code can be raced; a unique key cannot. |
+| Lessons are 60 or 90 minutes and start on the half hour | **Database**: CHECK | Fixed facts, and the slot model depends on them. |
+| Closed on Mondays | **Database**: CHECK | It is a fixed fact about the centre. The only exception is a tag only the importer can set, because the export really contains a Monday lesson. |
+| A cancelled booking has a time and a "by whom" | **Database**: CHECK | Keeps cancelled rows complete, which the later charging rule needs. |
+| The change record is never edited | **Database**: triggers | The history is only worth anything if it cannot be rewritten. |
+| No more than 6 lessons per tutor per day | **Code**, with a row lock on the tutor | It is a count across rows, and MySQL has no constraint for that. The lock makes two people booking the same tutor wait for each other, so the count cannot be raced. The weakness: something that bypasses the service can break it. |
+| Opening hours, 16:00 cut-off, "not in the past", "not after it started", pair of at most two | **Code** | They need the clock or configuration. The brief only says "mid-morning to mid-evening", so hours are a setting. |
+
+### API shape
+
+| | |
+|---|---|
+| `POST /bookings` | Create. With `pairWith` it joins an existing lesson as the second student. |
+| `POST /bookings/{ref}/move` | Change any of day, start, length, tutor, room. |
+| `POST /bookings/{ref}/cancel` | Needs `cancelledBy`: `FAMILY`, `TUTOR` or `CENTRE`. |
+| `POST /bookings/{ref}/no-show` | Only after the lesson has started. |
+| `GET /bookings?day=&tutorId=`, `GET /bookings/{ref}`, `GET /bookings/{ref}/changes` | Reads. |
+
+Refusals are `409` with a code, a sentence a receptionist can act on, and the booking in the way.
+
+**An endpoint I rejected: `PATCH /bookings/{id}` that takes any fields, and `DELETE /bookings/{id}`.**
+- A generic update lets a caller set `status` or the time directly, so the system cannot tell a cancellation by a sick tutor from a move, cannot require `cancelledBy`, and cannot write a before/after record. One endpoint per intention puts each rule next to the action it guards.
+- `DELETE` would erase the history the owner and the tutors need. A cancelled booking has to remain, as cancelled.
+
+### Assumptions made while building
+
+- **The 6-a-day cap counts lessons, not students.** An exam pair is one lesson for the tutor.
+- **Past lessons are fixed.** Once a lesson has started it cannot be moved or cancelled; it can only be marked a no-show.
+- **A late cancellation (inside 4 hours) is allowed.** I record when and by whom, but do not decide who is charged.
+- **A rule-breaking row from the export holds no slot it was never entitled to.** L008 has no student slot (L007 holds it), and L034 has no tutor slot (L033 holds it). Moving one through the API repairs it and clears its tag.
+- **Students are identified by name.** MySQL's default collation ignores case and accents, so "Lê Minh Chau" and "Le Minh Chau" are the same student. That is probably right for a spreadsheet, and wrong if two real children share a name.
+- **The JVM runs in UTC.** Instants are stored in UTC and a lesson's day and time are plain local values, so no machine zone can shift a 15:00 lesson. The centre's zone is a setting.
+- **"Today" is Friday 6 March 2026, 17:00 (+07:00).** It is after Saturday's cut-off and before Sunday's. The real clock is never used unless you blank `bright-path.now`.
+- **There is no login.** Anyone who can reach the API can change the schedule (listed as broken in Phase 2).
+
+### What I checked
+
+28 tests run on the real export against a real MySQL. They cover each clash, the pair, the cap (including a cancellation making room), cancel, no-show and move, the cut-off flag, a failed move leaving nothing behind, repairing an exported row, the database refusing a clash, a Monday and an edit of the change record when I bypass the service, and 8 people racing for one slot (exactly one wins).
