@@ -184,3 +184,53 @@ Refusals are `409` with a code, a sentence a receptionist can act on, and the bo
 ### What I checked
 
 28 tests run on the real export against a real MySQL. They cover each clash, the pair, the cap (including a cancellation making room), cancel, no-show and move, the cut-off flag, a failed move leaving nothing behind, repairing an exported row, the database refusing a clash, a Monday and an edit of the change record when I bypass the service, and 8 people racing for one slot (exactly one wins).
+
+## Phase 4 · Reflect
+
+### What I would build next with another week
+
+1. **Tutor day view with changes (feature 3).** It is the second pain and the data is ready: the tutor's day is the current bookings, and "what changed since you were told" is the `booking_change` rows with `after_cutoff` true. It needs one read endpoint and a page.
+2. **Today view (feature 2).** One screen for the owner: today by tutor and room. A read over the same data.
+3. **Answers to the owner's questions**, before anything else is built. Questions 2 (who may change the schedule) and 5 (who pays when a tutor cancels) decide whether I need login and charging logic.
+4. **Cancellation charging.** Late means under 4 hours, and a tutor-initiated cancellation is never charged. The `cancelled_by` field and timestamps for it are already stored.
+5. **A way to tell the tutor.** WhatsApp, or a link to the tutor view, once the owner has chosen (question 3).
+6. **A report of the export's four rule-breaks**, so Mai can resolve them by moving or cancelling them.
+
+### What I know is weak
+
+- **The 6-a-day cap is only enforced in code.** Anything that writes around the service (a script, hand-typed SQL) can break it. The clash rules do not have this weakness; the cap does.
+- **`reservation` is derived data.** It is kept in step with `booking` by the service, not by the database. Changing a booking's status by hand would leave stale slots. I have no consistency check that compares the two.
+- **Only creates are tested for concurrency.** Two simultaneous moves or cancels rely on the same unique key and the tutor lock, but I did not test them, and I did not test a deadlock between two moves.
+- **No tests at the HTTP layer.** The service is tested thoroughly; the error mapping (409 codes, 400 for unknown fields) I checked by hand with `curl`.
+- **The legacy tag is a blunt tool.** One text column on `lesson`, and the Monday rule has an exception for any row where it is set. The API never sets it, but a direct SQL insert could.
+- **The tests need a running MySQL and clean it with Flyway `clean`.** Pointed at the wrong database, that would wipe it. There is no CI, and no Testcontainers to make it self-contained.
+- **The slot grid assumes lessons start on the half hour.** True for the export, and enforced, but a centre that wants a 10:15 lesson needs a different model.
+- **Student identity is a name.** Two children with the same name would be treated as one person, and a clash would be reported between them.
+- **The list view runs extra queries per booking.** Fine for a day of about 30 lessons, not for a month.
+- **`IMPORTED` change rows carry the pinned "now"**, so their `afterCutoff` flag is not meaningful. Only changes made through the API are.
+- **No screen, no login, no notification.** These are the choices I made in Phase 2, not accidents.
+
+### Where my AI assistant helped
+
+I used Claude Code throughout, and it did most of the typing. I steered it and reviewed what it produced.
+
+- **Reading the situation.** It transcribed the six brief screenshots, then checked the export with a script to find the rows that break the rules (the double-booked student, the tutor in two rooms, the seventh lesson on a Friday, the Monday lesson). I confirmed those against the CSV.
+- **Drafting.** It drafted Phases 1 to 3 of this file, which I then cut down: I told it to stop asking two of its owner questions and record them as assumptions, and to drop two items from the "does not hold together" table.
+- **The code and tests.** It wrote the schema, the Spring service, the API, the seed loader and the 28 tests, in the Spring Boot, JPA and MySQL stack I asked for.
+- **Where it was wrong, and running it caught it:**
+  - It set a Hibernate time-zone option that shifted every lesson by five hours on my machine. Fixed by running the JVM in UTC, with a test that would catch it.
+  - It wrote a Docker Compose file; Compose is not installed here. Replaced with a shell script.
+  - MySQL refused the trigger migration without SUPER because binary logging was on.
+  - A student "pairing with themselves" hit the raw unique key instead of a readable error.
+  - A failed CHECK constraint would have surfaced as a 500.
+
+### A suggestion I threw away, and why I was right to
+
+**Enforcing the 6-a-day cap with a database trigger, so it would have no weakness above.** It is attractive: the rule would then hold for every writer, like the clash rules.
+
+I rejected it for three reasons:
+- **It would have to count rows inside the trigger.** Under concurrent inserts a count in a trigger is the very race the tutor row lock exists to prevent, so it would need the same lock anyway.
+- **The refusal would be a generic SQL error.** The receptionist would see "database error" instead of "Tutor T1 already has 6 lessons on Friday".
+- **The owner has not said whether the cap can be overridden** (question 1). A trigger is hard to change and hide an exception inside; a line of code with a setting is not.
+
+I paid for that with the weakness listed above, and I say so rather than hide it. If the owner answers "never, no exceptions", a trigger becomes the right answer.
