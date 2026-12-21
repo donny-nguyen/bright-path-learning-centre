@@ -1,0 +1,30 @@
+spring:
+  application:
+    name: bright-path-booking
+  datasource:
+    url: jdbc:mysql://localhost:3307/brightpath?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true
+    username: brightpath
+    password: brightpath
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate          # Flyway owns the schema; Hibernate only checks it matches
+  flyway:
+    enabled: true
+  jackson:
+    default-property-inclusion: non_null
+    deserialization:
+      fail-on-unknown-properties: true   # a typo like "tutor" for "tutorId" is an error, not a silently ignored field
+    mapper:
+      accept-case-insensitive-enums: true
+
+bright-path:
+  zone: Asia/Ho_Chi_Minh
+  # "Today" is pinned to a moment inside the seed week (Fri 6 Mar 2026, 17:00 local), never the real clock.
+  # Override with BRIGHT_PATH_NOW=2026-03-06T10:00:00+07:00 ; set to an empty value to use the real clock.
+  now: ${BRIGHT_PATH_NOW:2026-03-06T17:00:00+07:00}
+  opening-start: "09:00"
+  opening-end: "21:30"
+  max-lessons-per-tutor-per-day: 6
+  cutoff-time: "16:00"
+  seed-on-startup: true
